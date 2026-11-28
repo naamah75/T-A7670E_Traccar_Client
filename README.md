@@ -66,6 +66,15 @@ Current template:
 // #define DUMP_AT_COMMANDS 1
 ```
 
+## Local configuration portal (T-A7670E)
+
+1. With the firmware already running, hold the **IO0** button near the ESP32 for one second. Holding it during reset or power-on enters download mode.
+2. Join the **Traccar-…** Wi-Fi network using the default password `traccar1`. To set a device-specific passphrase, define `PORTAL_WIFI_PASSWORD` in your local `config.h` (8–63 characters).
+3. Open **http://192.168.4.1/**. You can change the Traccar URL, device ID, APN and the delay between uploads. **Save and restart** stores the settings in flash. On subsequent starts, these four values override their compiled defaults. The SIM PIN and other firmware options still come from the local configuration.
+4. **Status & logs** shows the latest firmware events, including GNSS and upload results. Reload the page for current events or download them as text. The log holds up to 32 events in RAM and clears at restart.
+
+The access point shuts down after five minutes without a page or log request. It works without mobile coverage.
+
 ## Build
 
 ```bash
@@ -94,8 +103,16 @@ pio run -t upload
 pio device monitor -b 115200
 ```
 
+## Tracker recovery and diagnostics
+
+The tracker retries modem startup, network registration, mobile data activation and GNSS setup with a delay that grows from 5 to 60 seconds. After three consecutive upload failures it rechecks registration and reopens the mobile data context. The tracker resumes reporting when service returns. While mobile data is active and GNSS has no fix, the tracker sends a heartbeat immediately if it has not tried to report yet, then at most once every two minutes. The heartbeat sends `heartbeat=true` and `valid=false` without coordinates. Traccar can associate it with the last known position. Real fixes are sent at the configured upload interval. The tracker sets its clock from a GNSS fix or from modem time when available. Heartbeats include UTC when the clock has been set. Otherwise Traccar supplies the receipt time. Local logs show UTC for events recorded after synchronization and elapsed time since boot for earlier events.
+
+On A7670/A7608 modems the heartbeat includes the serving LTE cell when available. For an approximate position, enable LBS geolocation on the Traccar server and configure a provider. Allow invalid positions to be processed and leave the Wi-Fi requirement disabled for cell-only reports. If the modem cannot provide cell data, the tracker still sends the heartbeat.
+
+Raw GNSS logging requires `DEBUG_GPS_RAW=1` in `config.h`. Battery percentage is omitted from reports because the firmware has no calibrated battery measurement.
+
 ## Notes
 
 - the current base is the official LilyGO example, not `sim7000-tracker`
-- Traccar transport uses plain `HTTP` against the server configured in `config.h`
+- Traccar transport uses plain `HTTP` by default against the configured server
 - GNSS handling uses the LilyGO `TinyGSM` fork required by the upstream example

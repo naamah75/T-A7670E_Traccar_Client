@@ -11,6 +11,8 @@
 
 // Keep enabled while bringing up the official LilyGO baseline.
 #define DEBUG_SKETCH 1
+// Set to 1 to issue an additional AT query for the raw GNSS response after each fix.
+#define DEBUG_GPS_RAW 0
 // Uncomment to dump all AT commands from TinyGSM.
 // #define DUMP_AT_COMMANDS 1
 
