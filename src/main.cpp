@@ -45,7 +45,7 @@ const char* request_url = TRACCAR_URL;
 uint32_t report_interval_ms()
 {
 #if defined(LILYGO_T_A7670)
-    return trackerSettings.intervalSeconds * 1000UL;
+    return (trackerSettings.usbProfile ? trackerSettings.usbIntervalSeconds : trackerSettings.intervalSeconds) * 1000UL;
 #else
     return REPORT_LOCATION_RATE_SECOND * 1000UL;
 #endif
@@ -53,22 +53,22 @@ uint32_t report_interval_ms()
 const char* post_format =
     "deviceid=%s&lat=%.7f&lon=%.7f&timestamp=%04d-%02d-%02dT%02d:%02d:%02dZ&speed=%.2f&bearing=%.2f&altitude=%.2f&hdop=%.2f";
 
-void light_sleep_delay(uint32_t ms)
+void light_sleep_delay(uint32_t ms, bool wakeForObservation = false)
 {
-#if DEBUG_SKETCH
-    delay(ms);
-#elif defined(LILYGO_T_A7670)
+#if defined(LILYGO_T_A7670)
     const uint32_t started = millis();
     uint32_t elapsed = 0;
-    while (elapsed < ms) {
-        if (portalNeedsAwake()) {
-            delay(25);
+    while (elapsed < ms && !(wakeForObservation && portalRequestPending())) {
+        if (DEBUG_SKETCH || portalNeedsAwake()) {
+            delay(min(ms - elapsed, static_cast<uint32_t>(25)));
         } else {
             esp_sleep_enable_timer_wakeup((ms - elapsed) * 1000ULL);
             if (esp_light_sleep_start() != ESP_OK) delay(25);
         }
         elapsed = millis() - started;
     }
+#elif DEBUG_SKETCH
+    delay(ms);
 #else
     esp_sleep_enable_timer_wakeup(ms * 1000ULL);
     esp_light_sleep_start();
@@ -210,20 +210,29 @@ void syncClockFromModem()
 }  // namespace
 
 #if defined(TINY_GSM_MODEM_A7670) || defined(TINY_GSM_MODEM_A7608)
-bool read_lte_cell(char* field, size_t capacity)
+String read_modem_line(const char* command, const char* prefix, uint32_t timeout)
 {
-    modem.sendAT("+CPSI?");
+    modem.sendAT(command);
     String response;
-    if (modem.waitResponse(9000UL, response) != 1) return false;
+    if (modem.waitResponse(timeout, response) != 1) return {};
+    const int offset = response.indexOf(prefix);
+    if (offset < 0) return {};
+    const int start = offset + strlen(prefix);
+    const int end = response.indexOf('\r', start);
+    String line = end < 0 ? response.substring(start) : response.substring(start, end);
+    line.trim();
+    return line;
+}
 
-    const int prefix = response.indexOf("+CPSI:");
-    if (prefix < 0) return false;
+bool read_lte_cell(LteCell& cell)
+{
+    const String response = read_modem_line("+CPSI?", "+CPSI:", 9000);
 
     unsigned int mcc, mnc, tac;
     unsigned long cellId;
     int consumed = 0;
     // CPSI reports the TAC in hex and the serving cell ID in decimal.
-    if (sscanf(response.c_str() + prefix, "+CPSI: LTE,Online,%3u-%3u,0x%x,%lu,%n",
+    if (sscanf(response.c_str(), "LTE,Online,%3u-%3u,0x%x,%lu,%n",
                &mcc, &mnc, &tac, &cellId, &consumed) != 4 || consumed == 0 ||
         mcc < 100 || mcc > 999 || mnc > 999 || tac >= 0xffff ||
         cellId == 0 || cellId >= 0x0fffffffUL) {
@@ -232,15 +241,52 @@ bool read_lte_cell(char* field, size_t capacity)
 
     const int signal = modem.getSignalQuality();
     if (signal < 0 || signal > 31) return false;
-    const int length = snprintf(field, capacity, "&cell=%u,%u,%u,%lu,%d",
-                                mcc, mnc, tac, cellId, -113 + signal * 2);
-    return length > 0 && static_cast<size_t>(length) < capacity;
+    cell = {mcc, mnc, tac, cellId, -113 + signal * 2};
+    return true;
+}
+#endif
+
+#if defined(LILYGO_T_A7670)
+uint16_t readBatteryMillivolts()
+{
+    constexpr unsigned samples = 8;
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < samples; ++i) {
+        sum += analogReadMilliVolts(BOARD_BAT_ADC_PIN);
+    }
+    // The board divides VBAT by two before the ESP32 ADC.
+    const uint32_t voltage = (2 * sum + samples / 2) / samples;
+#if DEBUG_SKETCH
+    Serial.printf("Board VBAT reading: %lu mV\n", static_cast<unsigned long>(voltage));
+#endif
+    return voltage >= 2000 && voltage <= 4500 ? voltage : 0;
+}
+
+uint16_t readModemSupplyMillivolts()
+{
+    const String response = read_modem_line("+CBC", "+CBC:", 2000);
+#if DEBUG_SKETCH
+    Serial.printf("Modem CBC reading: %s\n", response.isEmpty() ? "unavailable" : response.c_str());
+#endif
+    unsigned state, level, millivolts;
+    int consumed = 0;
+    if (sscanf(response.c_str(), "%u,%u,%u%n", &state, &level, &millivolts, &consumed) == 3 &&
+        consumed == static_cast<int>(response.length())) {
+        return millivolts >= 2500 && millivolts <= 5500 ? millivolts : 0;
+    }
+
+    float value;
+    if (sscanf(response.c_str(), "%f%n", &value, &consumed) != 1 || !isfinite(value)) return 0;
+    const String unit = response.substring(consumed);
+    if (unit == "V" || (unit.isEmpty() && value < 10)) value *= 1000;
+    else if (unit != "mV" && !unit.isEmpty()) return 0;
+    return value >= 2500 && value <= 5500 ? static_cast<uint16_t>(lroundf(value)) : 0;
 }
 #endif
 
 bool post_report(const GPSInfo* info)
 {
-    char post_buffer[256];
+    char post_buffer[288];
     int length;
     if (info) {
         length = snprintf(post_buffer, sizeof(post_buffer), post_format, client_id,
@@ -252,7 +298,10 @@ bool post_report(const GPSInfo* info)
         char timeField[32]{};
 #if defined(TINY_GSM_MODEM_A7670) || defined(TINY_GSM_MODEM_A7608)
         syncClockFromModem();
-        if (read_lte_cell(cellField, sizeof(cellField))) {
+        LteCell cell{};
+        if (read_lte_cell(cell)) {
+            snprintf(cellField, sizeof(cellField), "&cell=%u,%u,%u,%lu,%d",
+                     cell.mcc, cell.mnc, cell.tac, cell.id, cell.signal);
             Serial.println("Heartbeat includes serving LTE cell");
             portalLog("Heartbeat includes serving LTE cell");
         } else {
@@ -271,6 +320,22 @@ bool post_report(const GPSInfo* info)
         portalLog("Traccar payload too long");
         return false;
     }
+
+#if defined(LILYGO_T_A7670)
+    const uint16_t batteryMv = readBatteryMillivolts();
+    const uint16_t supplyMv = readModemSupplyMillivolts();
+    portalSetVoltages(batteryMv, supplyMv);
+    char batteryField[20]{};
+    char supplyField[20]{};
+    if (batteryMv) snprintf(batteryField, sizeof(batteryField), "&battery=%.3f", batteryMv / 1000.0);
+    if (supplyMv) snprintf(supplyField, sizeof(supplyField), "&power=%.3f", supplyMv / 1000.0);
+    const size_t available = sizeof(post_buffer) - length;
+    const int appended = snprintf(post_buffer + length, available, "%s%s", batteryField, supplyField);
+    if (appended < 0 || static_cast<size_t>(appended) >= available) {
+        portalLog("Traccar payload too long");
+        return false;
+    }
+#endif
 
     Serial.print("Request url:");
     Serial.println(request_url);
@@ -304,16 +369,25 @@ bool post_report(const GPSInfo* info)
     return httpCode == 200;
 }
 
-bool acquire_location(GPSInfo& info)
+bool acquire_location(GPSInfo& info, bool& realFix)
 {
-    bool ok = modem.getGPS_Ex(info);
-    if (ok) {
+    realFix = modem.getGPS_Ex(info) && info.isFix;
+    if (realFix) {
         if (!gpsClockSet && setTrackerClock(info.year, info.month, info.day, info.hour,
                                              info.minute, info.second, 0)) {
             gpsClockSet = true;
             portalLog("Clock synchronized from GNSS");
         }
         portalLog("GNSS fix acquired", PortalStatus::Gnss);
+#if defined(LILYGO_T_A7670)
+        char fixTime[20];
+        snprintf(fixTime, sizeof(fixTime), "%04d-%02d-%02d %02d:%02d:%02d",
+                 info.year, info.month, info.day, info.hour, info.minute, info.second);
+        const PortalGnssDetails details{info.isFix, info.gps_satellite_num, info.beidou_satellite_num,
+                                       info.glonass_satellite_num, info.galileo_satellite_num,
+                                       info.HDOP, info.PDOP, info.VDOP, info.altitude, info.speed};
+        portalSetFix(info.latitude, info.longitude, info.year >= 2024 ? fixTime : "", details);
+#endif
         log_gps_info(info);
         return true;
     }
@@ -332,7 +406,7 @@ void modem_enter_sleep(uint32_t ms)
 {
 #if DEBUG_SKETCH
     Serial.printf("DEBUG_SKETCH active, skipping modem sleep for %u seconds\n", ms / 1000);
-    delay(ms);
+    light_sleep_delay(ms, true);
 #else
     Serial.printf("Enter modem sleep mode,Will wake up in %u seconds\n", ms / 1000);
     pinMode(MODEM_DTR_PIN, OUTPUT);
@@ -342,7 +416,7 @@ void modem_enter_sleep(uint32_t ms)
     } else {
         Serial.println("Modem enter sleep mode success!");
     }
-    light_sleep_delay(ms);
+    light_sleep_delay(ms, true);
     digitalWrite(MODEM_DTR_PIN, LOW);
     light_sleep_delay(500);
 #endif
@@ -350,7 +424,25 @@ void modem_enter_sleep(uint32_t ms)
 
 namespace {
 constexpr uint8_t uploadFailuresBeforeReconnect = 3;
-constexpr uint32_t heartbeatIntervalMs = 120000;
+uint32_t heartbeatIntervalMs()
+{
+#if defined(LILYGO_T_A7670)
+    return (trackerSettings.usbProfile ? trackerSettings.usbHeartbeatSeconds : trackerSettings.heartbeatSeconds) * 1000UL;
+#else
+    return 120000;
+#endif
+}
+
+uint32_t noFixPollMs()
+{
+    return min(heartbeatIntervalMs(), static_cast<uint32_t>(15000));
+}
+
+#if defined(LILYGO_T_A7670)
+GPSInfo lastSentFix{};
+uint32_t lastSentFixMs = 0;
+bool sentFix = false;
+#endif
 bool reportAttempted = false;
 uint32_t lastReportAttemptMs = 0;
 constexpr uint32_t firstRecoveryDelayMs = 5000;
@@ -368,9 +460,112 @@ void reportStatus(const char* message, PortalStatus status)
     portalLog(message, status);
 }
 
+#if defined(LILYGO_T_A7670)
+String queryGnssDiagnostics()
+{
+    const String power = read_modem_line("+CGNSSPWR?", "+CGNSSPWR:", 3000);
+    const String info = read_modem_line("+CGNSSINFO", "+CGNSSINFO:", 3000);
+    String result = "GNSS receiver: ";
+    if (power == "1" || power.startsWith("1,")) {
+        result += "on";
+    } else if (power == "0" || power.startsWith("0,")) {
+        result += "off";
+    } else {
+        result += "unavailable";
+    }
+
+    const int modeEnd = info.indexOf(',');
+    const String mode = modeEnd < 0 ? info : info.substring(0, modeEnd);
+    result += "\nCurrent fix: ";
+    if (mode == "2") {
+        result += "2D";
+    } else if (mode == "3") {
+        result += "3D";
+    } else {
+        result += info.isEmpty() ? "unavailable" : "no fix";
+    }
+    if (modeEnd >= 0 && mode != "2" && mode != "3") {
+        const char* labels[] = {"GPS", "BeiDou", "GLONASS", "Galileo"};
+        int start = modeEnd + 1;
+        for (const char* label : labels) {
+            if (start >= static_cast<int>(info.length())) break;
+            const int end = info.indexOf(',', start);
+            const String count = end < 0 ? info.substring(start) : info.substring(start, end);
+            if (!count.isEmpty() && count.length() == strspn(count.c_str(), "0123456789")) {
+                result += "\nSatellites reported (";
+                result += label;
+                result += "): ";
+                result += count;
+            }
+            if (end < 0) break;
+            start = end + 1;
+        }
+        result += "\nCGNSSINFO (raw): ";
+        result += info;
+    }
+    return result;
+}
+
+void refreshRadioDiagnostics()
+{
+    if (!takeDiagnosticsRequest()) return;
+
+    if (!modem.testAT(1000)) {
+        finishDiagnostics("Modem is not responding.", "GNSS state unavailable.");
+        return;
+    }
+
+    const String sim = read_modem_line("+CPIN?", "+CPIN:", 3000);
+    const String operatorInfo = read_modem_line("+COPS?", "+COPS:", 3000);
+    const String eps = read_modem_line("+CEREG?", "+CEREG:", 3000);
+    const String cell = read_modem_line("+CPSI?", "+CPSI:", 9000);
+    const int signal = modem.getSignalQuality();
+    String result = "SIM status: ";
+    result += sim.isEmpty() ? "unavailable" : sim.c_str();
+    result += "\nOperator (COPS): ";
+    result += operatorInfo.isEmpty() ? "unavailable" : operatorInfo.c_str();
+    result += "\nLTE registration (CEREG): ";
+    result += eps.isEmpty() ? "unavailable" : eps.c_str();
+    result += "\nMobile data: ";
+    result += mobileReady ? "active" : "not active";
+    result += "\nSignal (CSQ): ";
+    if (signal >= 0 && signal <= 31) {
+        result += String(signal);
+        result += "/31 (";
+        if (signal == 0) result += "<= ";
+        if (signal == 31) result += ">= ";
+        result += String(-113 + 2 * signal);
+        result += " dBm)";
+    } else {
+        result += "unavailable";
+    }
+
+    const char* labels[] = {"Radio mode", "Service state", "MCC-MNC", "TAC", "Cell ID",
+                            "PCI", "Band", "EARFCN", "DL bandwidth", "UL bandwidth",
+                            "RSRQ (raw)", "RSRP (raw)", "RSSI (raw)", "RSSNR (raw)"};
+    if (cell.startsWith("LTE,")) {
+        int start = 0;
+        for (const char* label : labels) {
+            const int comma = cell.indexOf(',', start);
+            const String value = comma < 0 ? cell.substring(start) : cell.substring(start, comma);
+            result += '\n';
+            result += label;
+            result += ": ";
+            result += value.isEmpty() ? "unavailable" : value.c_str();
+            if (comma < 0) break;
+            start = comma + 1;
+        }
+    }
+    result += "\nCPSI (raw): ";
+    result += cell.isEmpty() ? "unavailable" : cell.c_str();
+    const String gnss = queryGnssDiagnostics();
+    finishDiagnostics(result.c_str(), gnss.c_str());
+}
+#endif
+
 void waitForRecovery()
 {
-    light_sleep_delay(recoveryDelayMs);
+    light_sleep_delay(recoveryDelayMs, true);
     recoveryDelayMs = min(recoveryDelayMs * 2, maxRecoveryDelayMs);
 }
 
@@ -499,6 +694,7 @@ void setup()
     Serial.println("Start Official Traccar Baseline");
 #if defined(LILYGO_T_A7670)
     setupPortal();
+    analogSetPinAttenuation(BOARD_BAT_ADC_PIN, ADC_11db);
 #endif
 
     SerialAT.begin(115200, SERIAL_8N1, MODEM_RX_PIN, MODEM_TX_PIN);
@@ -540,35 +736,101 @@ void loop()
     if (!modemReady) modemReady = initializeModem();
     if (modemReady && !mobileReady) mobileReady = connectMobileData();
     if (mobileReady && !gnssReady) gnssReady = initializeGnss();
+#if defined(LILYGO_T_A7670)
+    refreshRadioDiagnostics();
+#endif
     if (!mobileReady) {
+#if defined(LILYGO_T_A7670)
+        if (takeObservationRequest() != ObservationMode::None) {
+            finishObservation(nullptr, "Mobile data unavailable. Try again.");
+        }
+#endif
         waitForRecovery();
         return;
     }
 
     GPSInfo info{};
-    const bool hasLocation = gnssReady && acquire_location(info);
+    bool realFix = false;
+    const bool hasLocation = gnssReady && acquire_location(info, realFix);
+#if defined(LILYGO_T_A7670)
+    const ObservationMode observationMode = takeObservationRequest();
+    if (observationMode != ObservationMode::None) {
+        CellObservation observation{};
+        observation.manualCoordinates = observationMode == ObservationMode::Manual;
+        if (!observation.manualCoordinates &&
+            (!realFix || !isfinite(info.latitude) || !isfinite(info.longitude) ||
+             fabs(info.latitude) > 90 || fabs(info.longitude) > 180 || info.year < 2024)) {
+            finishObservation(nullptr, "No real GPS fix. Move outdoors and try again.");
+        } else if (!read_lte_cell(observation.cell)) {
+            finishObservation(nullptr, "Serving LTE cell unavailable. Try again.");
+        } else if (observation.manualCoordinates) {
+            syncClockFromModem();
+            const time_t now = time(nullptr);
+            tm utc{};
+            if (now >= minimumClockTime && gmtime_r(&now, &utc)) {
+                strftime(observation.measuredAt, sizeof(observation.measuredAt), "%Y-%m-%d %H:%M:%S", &utc);
+            }
+            finishObservation(&observation, "LTE cell ready. Enter the measured coordinates.");
+        } else {
+            observation.latitude = info.latitude;
+            observation.longitude = info.longitude;
+            snprintf(observation.measuredAt, sizeof(observation.measuredAt),
+                     "%04d-%02d-%02d %02d:%02d:%02d", info.year, info.month, info.day,
+                     info.hour, info.minute, info.second);
+            finishObservation(&observation, "GPS and LTE observation ready.");
+        }
+    }
+#endif
     if (gnssReady && !hasLocation) {
         reportStatus("Waiting for GNSS fix", PortalStatus::Gnss);
     }
-    if (!hasLocation && reportAttempted && millis() - lastReportAttemptMs < heartbeatIntervalMs) {
+    if (!hasLocation && reportAttempted && millis() - lastReportAttemptMs < heartbeatIntervalMs()) {
         if (gnssReady) {
-            modem_enter_sleep(15000);
+            modem_enter_sleep(noFixPollMs());
         } else {
             waitForRecovery();
         }
         return;
     }
 
+#if defined(LILYGO_T_A7670)
+    // Compare against the last accepted fix so small steps accumulate.
+    const uint32_t sinceFix = millis() - lastSentFixMs;
+    const uint32_t stationaryIntervalMs = (trackerSettings.usbProfile ? trackerSettings.usbStationarySeconds :
+                                           trackerSettings.stationarySeconds) * 1000UL;
+    if (realFix && sentFix && sinceFix < report_interval_ms()) {
+        modem_enter_sleep(report_interval_ms() - sinceFix);
+        return;
+    }
+    if (realFix && sentFix && sinceFix < stationaryIntervalMs) {
+        constexpr double radians = 0.017453292519943295;
+        const double dLat = (info.latitude - lastSentFix.latitude) * radians;
+        const double dLon = remainder(info.longitude - lastSentFix.longitude, 360.0) * radians;
+        const double x = dLon * cos((info.latitude + lastSentFix.latitude) * radians / 2);
+        if (hypot(x, dLat) * 6371000 < 30) {
+            const uint32_t remaining = stationaryIntervalMs - sinceFix;
+            modem_enter_sleep(min(report_interval_ms(), remaining));
+            return;
+        }
+    }
+#endif
     Serial.println(hasLocation ? "GPS position ready, sending to Traccar..." : "Sending Traccar heartbeat without GNSS fix");
     const bool sent = post_report(hasLocation ? &info : nullptr);
     reportAttempted = true;
     lastReportAttemptMs = millis();
     if (sent) {
+#if defined(LILYGO_T_A7670)
+        if (realFix) {
+            lastSentFix = info;
+            lastSentFixMs = lastReportAttemptMs;
+            sentFix = true;
+        }
+#endif
         uploadFailures = 0;
         recoveryDelayMs = firstRecoveryDelayMs;
         reportStatus(hasLocation ? "Traccar upload succeeded" : "Traccar heartbeat succeeded",
                      PortalStatus::UploadSuccess);
-        modem_enter_sleep(hasLocation ? report_interval_ms() : 15000);
+        modem_enter_sleep(hasLocation ? report_interval_ms() : noFixPollMs());
         return;
     }
 
@@ -579,6 +841,6 @@ void loop()
         reportStatus("Reconnecting mobile data after failed reports", PortalStatus::Mobile);
         waitForRecovery();
     } else {
-        light_sleep_delay(hasLocation ? report_interval_ms() : 15000);
+        light_sleep_delay(hasLocation ? report_interval_ms() : noFixPollMs(), true);
     }
 }
